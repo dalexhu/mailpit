@@ -1,0 +1,198 @@
+name: Mailpit GHCR Builder and admission lab
+run-name: GHCR Builder and admission lab (${{ github.run_id }})
+
+on:
+  push:
+    branches: [lab/ghcr-builder-index-20261226]
+    paths: [.github/workflows/docker-builder-ghcr-run.yml]
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/dalexhu/mailpit-builder-hybrid-lab
+  PLATFORMS: linux/386,linux/amd64,linux/arm64
+
+jobs:
+  builder:
+    if: github.repository == 'dalexhu/mailpit' && github.ref == 'refs/heads/lab/ghcr-builder-index-20261226'
+    uses: docker/github-builder/.github/workflows/build.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e # v1.22.0
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      runner: |
+        default=ubuntu-24.04
+        linux/arm64=ubuntu-24.04-arm
+      distribute: true
+      setup-qemu: true
+      output: image
+      push: true
+      sign: 'true'
+      context: .
+      build-args: VERSION=ghcr-builder-lab
+      platforms: linux/386,linux/amd64,linux/arm64
+      meta-images: ghcr.io/dalexhu/mailpit-builder-hybrid-lab
+      meta-flavor: latest=false
+      meta-tags: type=raw,value=builder-lab-${{ github.run_id }}-${{ github.run_attempt }}
+      labels: |
+        org.opencontainers.image.source=https://github.com/dalexhu/mailpit
+        io.github.cosign-lab.run=${{ github.run_id }}-${{ github.run_attempt }}
+    secrets:
+      registry-auths: |
+        - registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+  provenance:
+    needs: builder
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      amd64: ${{ steps.verify.outputs.amd64 }}
+    env:
+      INDEX_DIGEST: ${{ needs.builder.outputs.digest }}
+      BUILDER_SIGNED: ${{ needs.builder.outputs.signed }}
+      BUILDER_CERTIFICATE_IDENTITY: https://github.com/docker/github-builder/.github/workflows/build.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e
+      SOURCE_REPOSITORY: ${{ github.repository }}
+      SOURCE_REF: ${{ github.ref }}
+      SOURCE_SHA: ${{ github.sha }}
+      SOURCE_TRIGGER: push
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
+        with:
+          version: 1.3.0
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify every platform and check the index before direct signing
+        id: verify
+        shell: bash
+        run: |
+          [[ "$BUILDER_SIGNED" == true && $INDEX_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          evidence=provenance-evidence
+          mkdir -p "$evidence"
+          ref="$IMAGE@$INDEX_DIGEST"
+          tag="builder-lab-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          oras manifest fetch --output "$evidence/tag.json" "$IMAGE:$tag"
+          checksum=$(shasum -a 256 "$evidence/tag.json")
+          [[ "sha256:${checksum%% *}" == "$INDEX_DIGEST" ]]
+          printf '%s\n' "$ref" > "$evidence/image.txt"
+          VERIFY_EVIDENCE_DIR="$evidence" \
+            bash tools/ghcr-builder-lab/verify-builder-provenance.sh "$ref" "$PLATFORMS"
+
+          if cosign verify --experimental-oci11 --certificate-identity "$BUILDER_CERTIFICATE_IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --rekor-threshold 1 "$ref" > "$evidence/index-before-sign.log" 2>&1; then
+            echo 'Builder-only image index unexpectedly has a matching signature.' >&2
+            exit 1
+          else
+            status=$?
+          fi
+          cat "$evidence/index-before-sign.log"
+          [[ "$status" == 10 ]]
+          grep -Fq 'no signatures found' "$evidence/index-before-sign.log"
+          amd64=$(awk -F '\t' '$1=="linux/amd64" { print $2 }' "$evidence/digests.tsv")
+          [[ $amd64 =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'amd64=%s\n' "$amd64" >> "$GITHUB_OUTPUT"
+          {
+            printf 'Verified signed SLSA v1 provenance with Rekor for %s\n\n' "$ref"
+            printf '| Platform | Platform manifest | Signed attestation manifest |\n| --- | --- | --- |\n'
+            while IFS=$'\t' read -r platform manifest attestation; do
+              printf '| %s | %s | %s |\n' "$platform" "$manifest" "$attestation"
+            done < "$evidence/digests.tsv"
+            printf '\nBuilder-only index probe: no signatures found.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive the provenance evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mailpit-ghcr-provenance
+          path: provenance-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  sign-index:
+    needs: [builder, provenance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      INDEX_DIGEST: ${{ needs.builder.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Sign the GHCR index and verify the signature from GHCR
+        shell: bash
+        run: |
+          [[ $INDEX_DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          export CERTIFICATE_IDENTITY="https://github.com/$GITHUB_WORKFLOW_REF"
+          evidence=index-evidence
+          mkdir -p "$evidence"
+          ref="$IMAGE@$INDEX_DIGEST"
+          cosign sign --yes --bundle "$evidence/index.sigstore.json" "$ref"
+          jq -e '.verificationMaterial.tlogEntries | length > 0' "$evidence/index.sigstore.json" >/dev/null
+          jq -c '.verificationMaterial.tlogEntries[] | {logIndex, logId, kindVersion}' \
+            "$evidence/index.sigstore.json" > "$evidence/rekor.jsonl"
+          VERIFY_EVIDENCE_DIR="$evidence" bash tools/ghcr-builder-lab/verify-image.sh index "$ref" "$PLATFORMS"
+          printf 'Direct index signature verified for %s with %s\n' "$ref" "$CERTIFICATE_IDENTITY" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive the index signature evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mailpit-ghcr-index-signature
+          path: index-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  admission:
+    needs: [builder, provenance, sign-index]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    env:
+      INDEX_DIGEST: ${{ needs.builder.outputs.digest }}
+      AMD64_DIGEST: ${{ needs.provenance.outputs.amd64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify admission on an ephemeral kind cluster
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: bash tools/ghcr-builder-lab/verify-admission.sh
+      - name: Archive the server-side dry-run results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mailpit-ghcr-kubernetes-admission
+          path: admission-evidence/
+          retention-days: 7
+          if-no-files-found: ignore
